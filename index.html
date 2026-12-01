@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>好友行事曆</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="theme-color" content="#2563eb">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="好友行事曆">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <link rel="apple-touch-icon" href="icons/icon-180.png">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="style.css">
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+</head>
+<body>
+
+  <!-- 登入畫面 -->
+  <div id="login" class="screen hidden">
+    <div class="login-box">
+      <img src="icons/icon-192.png" alt="" width="88" height="88">
+      <h1>好友行事曆</h1>
+      <p>跟好友共用的行事曆和待辦，會自動同步到 Google 行事曆和 iPhone 行事曆。</p>
+      <button id="btnLogin" class="primary big">用 Google 登入</button>
+      <p id="loginMsg" class="msg"></p>
+    </div>
+  </div>
+
+  <!-- 授權過期時的提示 -->
+  <div id="reauth" class="overlay hidden">
+    <div class="sheet small center">
+      <p>需要重新連線到 Google 行事曆<br><small>（Google 的授權每小時會過期一次）</small></p>
+      <button id="btnReauth" class="primary big">點這裡繼續</button>
+    </div>
+  </div>
+
+  <div id="app" class="hidden">
+    <header>
+      <div class="title" id="hdrTitle">行事曆</div>
+      <button id="btnRefresh" class="icon" title="重新整理">⟳</button>
+      <button id="btnMe" class="avatar" title="帳號"></button>
+    </header>
+
+    <main>
+      <!-- 行事曆 -->
+      <section id="tab-cal" class="tab">
+        <div class="month-nav">
+          <button id="prevMonth" class="icon">‹</button>
+          <div id="monthLabel"></div>
+          <button id="nextMonth" class="icon">›</button>
+          <button id="todayBtn" class="ghost">今天</button>
+        </div>
+        <div class="legend" id="legend"></div>
+        <div class="weekdays"><span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span></div>
+        <div class="month-grid" id="monthGrid"></div>
+        <h3 id="dayTitle"></h3>
+        <div id="dayList"></div>
+        <button class="fab" id="fabEvent" title="新增行程">＋</button>
+      </section>
+
+      <!-- 待辦 -->
+      <section id="tab-todo" class="tab hidden">
+        <form id="todoForm" class="card">
+          <input id="todoTitle" placeholder="新增待辦…" autocomplete="off" required>
+          <div class="row">
+            <label class="grow">期限 <input type="date" id="todoDue"></label>
+            <label class="grow">給 <select id="todoScope"></select></label>
+          </div>
+          <button class="primary">新增待辦</button>
+        </form>
+        <div class="row filter">
+          <span>顯示：</span><select id="todoFilter"></select>
+        </div>
+        <div id="todoList"></div>
+        <details class="done-box">
+          <summary id="doneSummary">已完成</summary>
+          <div id="doneList"></div>
+        </details>
+      </section>
+
+      <!-- 群組 -->
+      <section id="tab-groups" class="tab hidden">
+        <form id="groupForm" class="card">
+          <h3>建立群組</h3>
+          <input id="groupName" placeholder="群組名稱，例如：籃球團" required>
+          <textarea id="groupEmails" rows="3" placeholder="好友的 Gmail，一行一個或用逗號分開&#10;（好友必須已經在好友名單裡）"></textarea>
+          <button class="primary">建立群組</button>
+          <p class="hint">會自動建立一個共用的 Google 行事曆，成員都能看、都能新增行程。</p>
+        </form>
+        <div id="groupList"></div>
+      </section>
+
+      <!-- 約時間 -->
+      <section id="tab-free" class="tab hidden">
+        <div class="card">
+          <label>群組 <select id="freeGroup"></select></label>
+          <div class="row">
+            <label class="grow">從 <input type="date" id="freeFrom"></label>
+            <label class="grow">到 <input type="date" id="freeTo"></label>
+          </div>
+          <div class="row">
+            <label class="grow">每天 <input type="time" id="freeStart" value="09:00"></label>
+            <label class="grow">到 <input type="time" id="freeEnd" value="22:00"></label>
+          </div>
+          <label>至少需要
+            <select id="freeDur">
+              <option value="30">30 分鐘</option>
+              <option value="60" selected>1 小時</option>
+              <option value="90">1.5 小時</option>
+              <option value="120">2 小時</option>
+              <option value="180">3 小時</option>
+              <option value="240">4 小時</option>
+            </select>
+          </label>
+          <button id="btnFind" class="primary">找大家都有空的時間</button>
+        </div>
+        <div id="freeInfo"></div>
+        <div id="freeResult"></div>
+      </section>
+    </main>
+
+    <nav class="tabs">
+      <button data-tab="cal" class="active"><b>📅</b><span>行事曆</span></button>
+      <button data-tab="todo"><b>✅</b><span>待辦</span></button>
+      <button data-tab="groups"><b>👥</b><span>群組</span></button>
+      <button data-tab="free"><b>🕒</b><span>約時間</span></button>
+    </nav>
+  </div>
+
+  <!-- 新增／編輯行程 -->
+  <div id="eventSheet" class="overlay hidden">
+    <form class="sheet" id="eventForm">
+      <h3 id="eventFormTitle">新增行程</h3>
+      <input id="evTitle" placeholder="標題" autocomplete="off" required>
+      <label>行事曆 <select id="evCal"></select></label>
+      <label class="check"><input type="checkbox" id="evAllDay"> 整天</label>
+      <div class="row">
+        <label class="grow">開始 <input type="date" id="evStartDate" required></label>
+        <label class="grow time-only"><span>&nbsp;</span><input type="time" id="evStartTime"></label>
+      </div>
+      <div class="row">
+        <label class="grow">結束 <input type="date" id="evEndDate" required></label>
+        <label class="grow time-only"><span>&nbsp;</span><input type="time" id="evEndTime"></label>
+      </div>
+      <input id="evLoc" placeholder="地點（選填）" autocomplete="off">
+      <textarea id="evDesc" rows="2" placeholder="備註（選填）"></textarea>
+      <div class="row">
+        <button type="button" id="evDelete" class="danger hidden">刪除</button>
+        <span class="grow"></span>
+        <button type="button" id="evCancel" class="ghost">取消</button>
+        <button class="primary" id="evSave">儲存</button>
+      </div>
+    </form>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

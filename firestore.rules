@@ -1,0 +1,42 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===== 好友名單：只有這裡列出的 Gmail 可以使用 =====
+    // 新增好友時，在這裡加一行，然後按「發布」
+    // 注意：全部用小寫，最後一個後面不要加逗號
+    function allowed() {
+      return request.auth != null && request.auth.token.email in [
+        'your-email@gmail.com',
+        'friend1@gmail.com',
+        'friend2@gmail.com'
+      ];
+    }
+    // ================================================
+
+    function myEmail() {
+      return request.auth.token.email;
+    }
+
+    // 使用者資料（名字、頭像、忙碌時段，不含行程內容）
+    match /users/{uid} {
+      allow read: if allowed();
+      allow write: if allowed() && request.auth.uid == uid;
+    }
+
+    // 群組：只有成員看得到，只有建立者能修改
+    match /groups/{gid} {
+      allow read: if allowed() && myEmail() in resource.data.memberEmails;
+      allow create: if allowed()
+        && request.resource.data.ownerUid == request.auth.uid
+        && myEmail() in request.resource.data.memberEmails;
+      allow update, delete: if allowed() && resource.data.ownerUid == request.auth.uid;
+    }
+
+    // 待辦：只有 visibleTo 名單裡的人看得到、改得到
+    match /todos/{tid} {
+      allow read, update, delete: if allowed() && myEmail() in resource.data.visibleTo;
+      allow create: if allowed() && myEmail() in request.resource.data.visibleTo;
+    }
+  }
+}
