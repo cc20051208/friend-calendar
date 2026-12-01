@@ -24,13 +24,23 @@ service cloud.firestore {
       allow write: if allowed() && request.auth.uid == uid;
     }
 
-    // 群組：只有成員看得到，只有建立者能修改
+    // 群組：只有成員看得到。建立者可以改全部；
+    // 其他成員只能登記「自己的」群組行事曆（memberCals 裡自己那一格）
     match /groups/{gid} {
       allow read: if allowed() && myEmail() in resource.data.memberEmails;
       allow create: if allowed()
         && request.resource.data.ownerUid == request.auth.uid
         && myEmail() in request.resource.data.memberEmails;
-      allow update, delete: if allowed() && resource.data.ownerUid == request.auth.uid;
+      allow delete: if allowed() && resource.data.ownerUid == request.auth.uid;
+      allow update: if allowed() && (
+        resource.data.ownerUid == request.auth.uid
+        || (
+          myEmail() in resource.data.memberEmails
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberCals'])
+          && request.resource.data.memberCals.diff(resource.data.memberCals).affectedKeys().hasOnly([request.auth.uid])
+          && request.resource.data.memberCals[request.auth.uid].email == myEmail()
+        )
+      );
     }
 
     // 待辦：只有 visibleTo 名單裡的人看得到、改得到
