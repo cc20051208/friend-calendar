@@ -90,11 +90,10 @@ main { flex: 1; width: 100%; max-width: 900px; margin: 0 auto; padding: 12px 12p
 #monthLabel { flex: 1; text-align: center; font-weight: 700; font-size: 18px; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--muted); margin-bottom: 8px; }
 .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 4px; vertical-align: -1px; }
-.weekdays, .month-grid { display: grid; grid-template-columns: repeat(7, 1fr); }
+.weekdays, .month-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
 .weekdays span { text-align: center; font-size: 12px; color: var(--muted); padding: 4px 0; }
 .month-grid { background: var(--card); border-radius: var(--radius); overflow: hidden; gap: 1px; background-color: var(--line); border: 1px solid var(--line); }
-.cell { background: var(--card); min-height: 56px; padding: 4px; display: flex; flex-direction: column; align-items: center; gap: 3px; text-align: left; }
-.cell.other { opacity: .4; }
+.cell { min-width: 0; overflow: hidden; background: var(--card); min-height: 56px; padding: 4px; display: flex; flex-direction: column; align-items: center; gap: 3px; text-align: left; }
 .cell .num { width: 26px; height: 26px; line-height: 26px; text-align: center; border-radius: 50%; font-size: 14px; }
 .cell.today .num { background: var(--primary); color: #fff; font-weight: 700; }
 .cell.sel { background: var(--today); }
