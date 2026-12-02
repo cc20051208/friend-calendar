@@ -249,6 +249,10 @@ async function acceptInvite(id) {
   const inv = snap.data();
   if (inv.expiresAt < Date.now()) throw new Error('這個邀請連結已過期，請跟朋友要新的。');
   const em = state.me.email;
+  if (inv.once) {
+    if (inv.usedBy && inv.usedBy !== em) throw new Error('這個邀請連結只能用一次，已經被別人用過了，請跟朋友要新的。');
+    if (!inv.usedBy) await updateDoc(doc(db, 'invites', id), { usedBy: em });
+  }
   const al = await getDoc(doc(db, 'allowed', em)).catch(() => null);
   if (!al?.exists()) {
     try { await setDoc(doc(db, 'allowed', em), { invite: id, at: Date.now() }); } catch (e) { console.warn('登記權限', e); }
@@ -275,7 +279,7 @@ function startListeners() {
       renderGroups(); renderScopes(); renderLegend();
       await syncGroupCalendars(snap.metadata.fromCache);
       await loadEvents();
-      if (firstGroups) { firstGroups = false; publishBusy().catch((e) => console.warn('publishBusy', e)); }
+      if (firstGroups) { firstGroups = false; publishBusy().catch((e) => console.warn('publishBusy', e)); } else publishBusySoon();
     },
     (err) => toast(`讀取群組失敗：${err.message}`),
   ));
@@ -655,8 +659,18 @@ async function publishBusy() {
   const all = [];
   Object.values(r.calendars || {}).forEach((c) => (c.busy || []).forEach((b) => all.push({ s: Date.parse(b.start), e: Date.parse(b.end) })));
   const busy = mergeIntervals(all);
-  await setDoc(doc(db, 'users', state.me.uid), { busy, busyUpdated: Date.now(), busyUntil: to.getTime() }, { merge: true });
+  // 忙碌時段只放在「我所在的群組」底下，只有同群組成員讀得到
+  const data = { busy, busyUpdated: Date.now(), busyUntil: to.getTime(), name: state.me.name, email: state.me.email };
+  for (const g of state.groups) {
+    try { await setDoc(doc(db, 'groups', g.id, 'busy', state.me.uid), data); } catch (e) { console.warn('寫入忙碌時段', g.name, e); }
+  }
+  // 清掉舊版存在個人資料裡的忙碌時段
+  if (!busyCleaned) {
+    busyCleaned = true;
+    updateDoc(doc(db, 'users', state.me.uid), { busy: deleteField(), busyUpdated: deleteField(), busyUntil: deleteField() }).catch(() => {});
+  }
 }
+let busyCleaned = false;
 
 // ---------- 行程表單 ----------
 let editing = null;
@@ -1045,7 +1059,7 @@ function renderGroups() {
         <button class="ghost small-btn" data-act="sharecal">🔗 分享我的 Google 行事曆</button>
         <button class="ghost small-btn" data-act="copy">📥 挑行程複製進來</button>
       </div>
-      ${owner ? `<button class="primary" data-act="invite">📨 產生邀請連結（${INVITE_DAYS} 天內有效）</button>
+      ${owner ? `<button class="primary" data-act="invite">📨 產生邀請連結</button>
         <div class="row"><button class="ghost small-btn" data-act="revoke">停用這個群組的所有邀請連結</button>
         <span class="grow"></span><button class="danger small-btn" data-act="delgroup">刪除群組</button></div>`
       : '<div class="hint">想退出或改名，請找群組建立者（👑）。</div>'}
@@ -1065,20 +1079,7 @@ $('groupList').onclick = (e) => {
     } else if (btn.dataset.act === 'copy') {
       await openCopyEvents(g);
     } else if (btn.dataset.act === 'invite') {
-      const ref = await addDoc(collection(db, 'invites'), {
-        groupId: g.id,
-        groupName: g.name,
-        createdBy: state.me.uid,
-        createdByName: state.me.name,
-        createdAt: Date.now(),
-        expiresAt: Date.now() + INVITE_DAYS * 86400000,
-      });
-      const link = `${location.origin}${location.pathname}#invite=${ref.id}`;
-      if (navigator.share) {
-        try { await navigator.share({ title: '好友行事曆邀請', text: `${state.me.name} 邀請你加入「${g.name}」`, url: link }); return; } catch { /* 取消分享就改用複製 */ }
-      }
-      await navigator.clipboard?.writeText(link).catch(() => {});
-      prompt(`邀請連結（${INVITE_DAYS} 天內有效，已嘗試幫你複製）。傳給朋友，他打開後用 Google 登入就會加入「${g.name}」：`, link);
+      openInviteOptions(g);
     } else if (btn.dataset.act === 'revoke') {
       if (!confirm(`停用「${g.name}」的所有邀請連結？\n已經加入的成員不受影響。`)) return;
       const snap = await getDocs(query(collection(db, 'invites'), where('createdBy', '==', state.me.uid), where('groupId', '==', g.id)));
@@ -1097,11 +1098,12 @@ $('groupList').onclick = (e) => {
       const em = btn.dataset.email;
       if (!confirm(`把 ${em} 移出「${g.name}」？\n\n他在這個群組建立的行程會一起從群組消失。`)) return;
       const members = g.memberEmails.filter((x) => x !== em);
-      await syncGroupTodos(g.id, members);
       const uid = memberUidByEmail(g, em);
       const update = { memberEmails: members };
       if (uid) update[`memberCals.${uid}`] = deleteField();
       await updateDoc(doc(db, 'groups', g.id), update);
+      await syncGroupTodos(g.id, members);
+      if (uid) await deleteDoc(doc(db, 'groups', g.id, 'busy', uid)).catch(() => {});
       toast('已移除');
     } else if (btn.dataset.act === 'delgroup') {
       if (!confirm(`確定刪除群組「${g.name}」？\n\n群組待辦會一起刪除；每個成員的群組行事曆（含行程）會在他們下次打開網頁時自動刪除。無法復原。`)) return;
@@ -1111,11 +1113,53 @@ $('groupList').onclick = (e) => {
         todos.slice(i, i + 400).forEach((t) => batch.delete(doc(db, 'todos', t.id)));
         await batch.commit();
       }
+      const busySnap = await getDocs(collection(db, 'groups', g.id, 'busy')).catch(() => null);
+      for (const d of busySnap?.docs || []) await deleteDoc(d.ref).catch(() => {});
       await deleteDoc(doc(db, 'groups', g.id));
       toast('群組已刪除');
     }
   });
 };
+
+// 產生邀請連結：可選有效時間、是否只能用一次
+function openInviteOptions(g) {
+  const html = `<label>有效時間
+      <select id="invTtl">
+        <option value="1">1 小時</option>
+        <option value="24" selected>1 天</option>
+        <option value="168">7 天</option>
+      </select></label>
+    <label>可以用幾次
+      <select id="invOnce">
+        <option value="1" selected>只能 1 個人用（最安全，用過就失效）</option>
+        <option value="0">不限人數（有效時間內誰拿到都能加入）</option>
+      </select></label>
+    <p class="hint">要邀請好幾個人，建議每人各產生一個「只能 1 個人用」的連結。連結外流時，按群組卡片上的「停用這個群組的所有邀請連結」。</p>`;
+  openPick(`邀請朋友加入「👥 ${g.name}」`, html, '產生連結', async () => {
+    const hours = Number($('invTtl').value);
+    const once = $('invOnce').value === '1';
+    const ref = await addDoc(collection(db, 'invites'), {
+      groupId: g.id,
+      groupName: g.name,
+      createdBy: state.me.uid,
+      createdByName: state.me.name,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + hours * 3600000,
+      once,
+      usedBy: null,
+    });
+    closePick();
+    const link = `${location.origin}${location.pathname}#invite=${ref.id}`;
+    const ttl = hours >= 24 ? `${hours / 24} 天` : `${hours} 小時`;
+    const desc = `${ttl}內有效${once ? '，只能 1 個人用' : ''}`;
+    if (navigator.share) {
+      try { await navigator.share({ title: '好友行事曆邀請', text: `${state.me.name} 邀請你加入「${g.name}」（${desc}）`, url: link }); return false; } catch { /* 取消分享就改用複製 */ }
+    }
+    await navigator.clipboard?.writeText(link).catch(() => {});
+    prompt(`邀請連結（${desc}，已嘗試幫你複製）。傳給朋友，他打開後用 Google 登入就會加入「${g.name}」：`, link);
+    return false;
+  });
+}
 
 // =====================================================================
 //  群組：分享整個行事曆 / 挑行程複製
@@ -1256,10 +1300,8 @@ $('btnFind').onclick = () => run($('btnFind'), async () => {
   await publishBusy(); // 先更新自己的
 
   const users = [];
-  for (let i = 0; i < g.memberEmails.length; i += 30) {
-    const snap = await getDocs(query(collection(db, 'users'), where('email', 'in', g.memberEmails.slice(i, i + 30))));
-    snap.forEach((d) => users.push(d.data()));
-  }
+  const snap = await getDocs(collection(db, 'groups', g.id, 'busy'));
+  snap.forEach((d) => { const u = d.data(); if (g.memberEmails.includes(u.email)) users.push(u); });
   const ready = users.filter((u) => u.busyUpdated);
   const missing = g.memberEmails.filter((em) => !ready.some((u) => u.email === em));
   const busy = ready.flatMap((u) => u.busy || []);
