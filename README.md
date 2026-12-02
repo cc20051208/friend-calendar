@@ -51,7 +51,7 @@
    - 選**正式版模式（production mode）**
 8. 建好後點上方的 **規則（Rules）** 分頁：
    - 把 `firestore.rules` 的內容整份貼上，取代原本的內容
-   - 把裡面的 `your-email@gmail.com`、`friend1@gmail.com`… 換成**你和好友的 Gmail**（全部小寫）
+   - 把裡面的 `your-email@gmail.com` 換成**你自己的 Gmail**（全部小寫）。你是管理者，不需要邀請連結；其他人都用邀請連結加入
    - 按 **發布**
 
 ---
@@ -67,8 +67,7 @@ Firebase 專案本身就是一個 Google Cloud 專案，所以不用另外建。
 3. **設定 OAuth 同意畫面**（新版介面叫「Google Auth Platform」）：
    - 應用程式名稱：`好友行事曆`，使用者支援電子郵件選你自己
    - 使用者類型（目標對象）選 **外部（External）**
-   - 發布狀態保持**測試中（Testing）**，不要按「發布應用程式」
-   - 在 **測試使用者（Test users）** 加入你和每個好友的 Gmail
+   - 發布狀態設成 **實際運作中（In production）**（按「發布應用程式」），這樣朋友用邀請連結就能直接登入
    - 在 **資料存取（Scopes）** 新增 `.../auth/calendar` 這個範圍。如果找不到，可以跳過，網頁登入時會自動要求。
 4. **建立 OAuth 用戶端 ID**：
    - 到「憑證（Credentials）」或「用戶端（Clients）」→ **建立憑證** → **OAuth 用戶端 ID**
@@ -114,16 +113,15 @@ Firebase 專案本身就是一個 Google Cloud 專案，所以不用另外建。
 
 ---
 
-## 新增一位好友（每次都要做這 4 件事）
+## 邀請好友（傳連結就好）
 
-1. **Google Cloud** → OAuth 同意畫面 → **測試使用者** → 加入他的 Gmail
-2. **Firebase** → Firestore → **規則** → 在名單裡加一行他的 Gmail → **發布**
-3. 請好友打開網址，**登入一次**
-4. 你在網頁的 **群組** 分頁，把他的 Gmail 加進群組
+1. 在網頁的 **👥 群組** 分頁建立群組
+2. 按 **📨 產生邀請連結**，用 LINE 或其他方式傳給朋友（連結 7 天內有效）
+3. 朋友打開連結 → 用 Google 登入 → 自動加入群組
 
-> 好友第一次登入後，群組行事曆會自動加到他的 Google 行事曆。如果他的 iPhone 已經登入 Google，就會自動出現。
+> 不想再讓人加入時，按 **停用這個群組的所有邀請連結**。已經加入的人不受影響。
 
----
+**前提**：Google Cloud 的「目標對象」發布狀態要是 **實際運作中（In production）**，任何 Google 帳號才能登入。未經 Google 審核的 App 最多 100 位新使用者。
 
 ## 使用時要知道的限制
 
@@ -142,8 +140,8 @@ Firebase 專案本身就是一個 Google Cloud 專案，所以不用另外建。
 | 狀況 | 解決方法 |
 |---|---|
 | 登入時出現 `redirect_uri_mismatch` 或 `origin_mismatch` | 步驟三第 4 步的「已授權的 JavaScript 來源」打錯了。必須是 `https://你的帳號.github.io`，不能有路徑，最後也不能有 `/` |
-| 登入時出現「存取遭拒，僅限測試人員」 | 這個 Gmail 還沒加進 Google Cloud 的**測試使用者** |
-| 登入後顯示「不在好友名單裡」 | 這個 Gmail 還沒加進 Firestore **規則**，或加了之後忘記按**發布** |
+| 登入時出現「存取遭拒，僅限測試人員」 | Google Cloud 的發布狀態還是「測試中」，請改成「實際運作中」 |
+| 登入後顯示「還沒有使用權限」 | 要用朋友給的**邀請連結**打開網頁再登入（連結 7 天有效）；管理者要把自己的 Gmail 填進規則的 isAdmin |
 | 登入後顯示 `auth/unauthorized-domain` | 步驟二第 6 步的授權網域還沒加 |
 | 行程讀不到，出現 `Google Calendar API has not been used` | 步驟三第 2 步的 API 還沒啟用 |
 | 按了登入沒反應 | 瀏覽器擋了彈出視窗，請允許這個網站開啟彈出視窗 |

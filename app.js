@@ -7,7 +7,7 @@ import {
 } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
 import {
   getFirestore, doc, getDoc, setDoc, addDoc, updateDoc, deleteDoc, deleteField, collection, query, where,
-  onSnapshot, getDocs, writeBatch,
+  onSnapshot, getDocs, writeBatch, arrayUnion,
 } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
 import { firebaseConfig, GOOGLE_CLIENT_ID } from './firebase-config.js';
 import { mergeIntervals, findFreeSlots } from './slots.js';
@@ -45,6 +45,16 @@ function ago(ms) {
   if (min < 60) return `${min} 分鐘前`;
   if (min < 1440) return `${Math.round(min / 60)} 小時前`;
   return `${Math.round(min / 1440)} 天前`;
+}
+
+// ---------- 邀請連結：網址 #invite=xxxx ----------
+const INVITE_DAYS = 7;
+{
+  const inv = new URLSearchParams(location.hash.slice(1)).get('invite');
+  if (inv) {
+    sessionStorage.setItem('pendingInvite', inv);
+    history.replaceState(null, '', location.pathname + location.search);
+  }
 }
 
 // ---------- 狀態 ----------
@@ -187,6 +197,9 @@ onAuthStateChanged(auth, async (user) => {
     state.me = null;
     $('app').classList.add('hidden');
     $('login').classList.remove('hidden');
+    if (sessionStorage.getItem('pendingInvite') && !$('loginMsg').textContent) {
+      $('loginMsg').textContent = '📨 你收到群組邀請，用 Google 登入就會自動加入。';
+    }
     return;
   }
   state.me = {
@@ -195,6 +208,12 @@ onAuthStateChanged(auth, async (user) => {
     name: user.displayName || user.email,
     photo: user.photoURL || '',
   };
+  let joinedName = null;
+  const pending = sessionStorage.getItem('pendingInvite');
+  if (pending) {
+    sessionStorage.removeItem('pendingInvite');
+    try { joinedName = await acceptInvite(pending); } catch (e) { console.warn(e); $('loginMsg').textContent = e.message; }
+  }
   try {
     await setDoc(doc(db, 'users', user.uid), { email: state.me.email, name: state.me.name, photo: state.me.photo }, { merge: true });
     const mine = (await getDoc(doc(db, 'users', user.uid))).data() || {};
@@ -204,7 +223,7 @@ onAuthStateChanged(auth, async (user) => {
     if (e.code === 'permission-denied') {
       const email = state.me.email;
       await signOut(auth);
-      $('loginMsg').textContent = `${email} 不在好友名單裡，請管理者把這個 Gmail 加進名單。`;
+      $('loginMsg').textContent = `${email} 還沒有使用權限。請跟朋友要一個「邀請連結」，用那個連結打開網頁再登入。`;
       return;
     }
     toast(e.message);
@@ -216,7 +235,27 @@ onAuthStateChanged(auth, async (user) => {
   initFreeForm();
   startListeners();
   renderAll();
+  if (joinedName) toast(`已加入群組「${joinedName}」🎉`);
 });
+
+// 用邀請連結加入：先登記「有使用權限」，再把自己加進群組
+async function acceptInvite(id) {
+  const snap = await getDoc(doc(db, 'invites', id));
+  if (!snap.exists()) throw new Error('這個邀請連結無效或已被停用，請跟朋友要新的。');
+  const inv = snap.data();
+  if (inv.expiresAt < Date.now()) throw new Error('這個邀請連結已過期，請跟朋友要新的。');
+  const em = state.me.email;
+  const al = await getDoc(doc(db, 'allowed', em)).catch(() => null);
+  if (!al?.exists()) {
+    try { await setDoc(doc(db, 'allowed', em), { invite: id, at: Date.now() }); } catch (e) { console.warn('登記權限', e); }
+  }
+  try {
+    await updateDoc(doc(db, 'groups', inv.groupId), { memberEmails: arrayUnion(em), lastInvite: id });
+  } catch (e) {
+    if (e.code !== 'permission-denied') throw e; // 已經是成員時會被拒絕，可以忽略
+  }
+  return inv.groupName || '群組';
+}
 
 // =====================================================================
 //  Firestore 即時資料
@@ -350,6 +389,14 @@ async function syncOnce(fromCache) {
     if (changed) {
       await updateDoc(ref, { [`memberCals.${me.uid}.sharedWith`]: [...shared] });
       mc.sharedWith = [...shared];
+    }
+  }
+
+  // 2.5) 群組待辦的可見名單跟上成員變動（例如有人用邀請連結加入）
+  for (const g of state.groups) {
+    for (const t of state.todos.filter((x) => x.groupId === g.id)) {
+      if ((t.visibleTo || []).join() === g.memberEmails.join()) continue;
+      try { await updateDoc(doc(db, 'todos', t.id), { visibleTo: g.memberEmails }); } catch (e) { console.warn(e); }
     }
   }
 
@@ -761,19 +808,17 @@ $('groupForm').onsubmit = (e) => {
   run(e.submitter, async () => {
     const name = $('groupName').value.trim();
     if (!name) return;
-    const others = parseEmails($('groupEmails').value).filter((x) => x !== state.me.email);
     await addDoc(collection(db, 'groups'), {
       name,
       ownerUid: state.me.uid,
       ownerEmail: state.me.email,
-      memberEmails: [state.me.email, ...others],
+      memberEmails: [state.me.email],
       memberCals: {},
       createdAt: Date.now(),
     });
     // 我的群組行事曆會由 syncGroupCalendars 自動建立並分享
     $('groupName').value = '';
-    $('groupEmails').value = '';
-    toast(`已建立群組「${name}」`);
+    toast(`已建立群組「${name}」，接著按「📨 產生邀請連結」邀請朋友`);
   });
 };
 
@@ -797,9 +842,9 @@ function renderGroups() {
       <h3>👥 ${esc(g.name)}${owner ? '<span class="badge">我建立的</span>' : ''}</h3>
       <div class="hint">每個成員都有自己的「👥 ${esc(g.name)}（名字）」行事曆。大家都看得到全部行程，但只能新增、修改、刪除自己建立的。</div>
       <div class="members">${chips}</div>
-      ${owner ? `<div class="row"><input class="grow" placeholder="新增成員的 Gmail" data-input="add">
-        <button class="ghost" data-act="add">加入</button></div>
-        <div class="row"><span class="grow"></span><button class="danger small-btn" data-act="delgroup">刪除群組</button></div>`
+      ${owner ? `<button class="primary" data-act="invite">📨 產生邀請連結（${INVITE_DAYS} 天內有效）</button>
+        <div class="row"><button class="ghost small-btn" data-act="revoke">停用這個群組的所有邀請連結</button>
+        <span class="grow"></span><button class="danger small-btn" data-act="delgroup">刪除群組</button></div>`
       : '<div class="hint">想退出或改名，請找群組建立者（👑）。</div>'}
     </div>`;
   }).join('');
@@ -812,7 +857,27 @@ $('groupList').onclick = (e) => {
   const g = state.groups.find((x) => x.id === card.dataset.group);
   if (!g) return;
   run(btn, async () => {
-    if (btn.dataset.act === 'add') {
+    if (btn.dataset.act === 'invite') {
+      const ref = await addDoc(collection(db, 'invites'), {
+        groupId: g.id,
+        groupName: g.name,
+        createdBy: state.me.uid,
+        createdByName: state.me.name,
+        createdAt: Date.now(),
+        expiresAt: Date.now() + INVITE_DAYS * 86400000,
+      });
+      const link = `${location.origin}${location.pathname}#invite=${ref.id}`;
+      if (navigator.share) {
+        try { await navigator.share({ title: '好友行事曆邀請', text: `${state.me.name} 邀請你加入「${g.name}」`, url: link }); return; } catch { /* 取消分享就改用複製 */ }
+      }
+      await navigator.clipboard?.writeText(link).catch(() => {});
+      prompt(`邀請連結（${INVITE_DAYS} 天內有效，已嘗試幫你複製）。傳給朋友，他打開後用 Google 登入就會加入「${g.name}」：`, link);
+    } else if (btn.dataset.act === 'revoke') {
+      if (!confirm(`停用「${g.name}」的所有邀請連結？\n已經加入的成員不受影響。`)) return;
+      const snap = await getDocs(query(collection(db, 'invites'), where('createdBy', '==', state.me.uid), where('groupId', '==', g.id)));
+      for (const d of snap.docs) await deleteDoc(d.ref);
+      toast(`已停用 ${snap.size} 個邀請連結`);
+    } else if (btn.dataset.act === 'add') {
       const input = card.querySelector('[data-input="add"]');
       const emails = parseEmails(input.value).filter((x) => !g.memberEmails.includes(x));
       if (!emails.length) throw new Error('請輸入正確的 Gmail（或這個人已經在群組裡）');

@@ -2,20 +2,46 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // ===== 好友名單：只有這裡列出的 Gmail 可以使用 =====
-    // 新增好友時，在這裡加一行，然後按「發布」
-    // 注意：全部用小寫，最後一個後面不要加逗號
-    function allowed() {
-      return request.auth != null && request.auth.token.email in [
-        'your-email@gmail.com',
-        'friend1@gmail.com',
-        'friend2@gmail.com'
+    // ===== 管理者：不用邀請連結也能使用（填你自己的 Gmail，全部小寫） =====
+    function isAdmin() {
+      return myEmail() in [
+        'your-email@gmail.com'
       ];
     }
-    // ================================================
+    // =====================================================================
 
+    function signedIn() {
+      return request.auth != null && request.auth.token.email != null;
+    }
     function myEmail() {
       return request.auth.token.email;
+    }
+    function invitePath(id) {
+      return /databases/$(database)/documents/invites/$(id);
+    }
+    function validInvite(id) {
+      return exists(invitePath(id)) && get(invitePath(id)).data.expiresAt > request.time.toMillis();
+    }
+    // 有使用權限 = 管理者，或曾經用有效的邀請連結登入過
+    function allowed() {
+      return signedIn() && (isAdmin() || exists(/databases/$(database)/documents/allowed/$(myEmail())));
+    }
+
+    // 使用權限登記：只能用有效的邀請連結替「自己」登記
+    match /allowed/{email} {
+      allow get: if signedIn() && myEmail() == email;
+      allow create: if signedIn() && myEmail() == email && validInvite(request.resource.data.invite);
+      allow delete: if signedIn() && isAdmin();
+    }
+
+    // 邀請連結：知道連結的人才讀得到（無法列出全部）；只有群組建立者能產生
+    match /invites/{id} {
+      allow get: if signedIn();
+      allow list: if allowed() && resource.data.createdBy == request.auth.uid;
+      allow create: if allowed()
+        && request.resource.data.createdBy == request.auth.uid
+        && get(/databases/$(database)/documents/groups/$(request.resource.data.groupId)).data.ownerUid == request.auth.uid;
+      allow delete: if allowed() && resource.data.createdBy == request.auth.uid;
     }
 
     // 使用者資料（名字、頭像、忙碌時段，不含行程內容）
@@ -24,8 +50,7 @@ service cloud.firestore {
       allow write: if allowed() && request.auth.uid == uid;
     }
 
-    // 群組：只有成員看得到。建立者可以改全部；
-    // 其他成員只能登記「自己的」群組行事曆（memberCals 裡自己那一格）
+    // 群組
     match /groups/{gid} {
       allow read: if allowed() && myEmail() in resource.data.memberEmails;
       allow create: if allowed()
@@ -33,12 +58,24 @@ service cloud.firestore {
         && myEmail() in request.resource.data.memberEmails;
       allow delete: if allowed() && resource.data.ownerUid == request.auth.uid;
       allow update: if allowed() && (
+        // 建立者：可以改全部
         resource.data.ownerUid == request.auth.uid
+        // 成員：只能登記自己的群組行事曆
         || (
           myEmail() in resource.data.memberEmails
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberCals'])
           && request.resource.data.memberCals.diff(resource.data.memberCals).affectedKeys().hasOnly([request.auth.uid])
           && request.resource.data.memberCals[request.auth.uid].email == myEmail()
+        )
+        // 新成員：用這個群組的有效邀請連結，只把「自己」加進成員名單
+        || (
+          !(myEmail() in resource.data.memberEmails)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberEmails', 'lastInvite'])
+          && request.resource.data.memberEmails.hasAll(resource.data.memberEmails)
+          && request.resource.data.memberEmails.size() == resource.data.memberEmails.size() + 1
+          && myEmail() in request.resource.data.memberEmails
+          && validInvite(request.resource.data.lastInvite)
+          && get(invitePath(request.resource.data.lastInvite)).data.groupId == gid
         )
       );
     }
