@@ -316,7 +316,16 @@ function calendars() {
       const who = mine ? '我' : (mc.name || mc.email);
       add({ id: mc.calendarId, name: g.name, color: groupColor(g), groupId: g.id, uid, mine, who });
       // 成員分享進群組的其他 Google 行事曆（整個行事曆，只能看）
-      (mc.extra || []).forEach((x) => add({ id: x.calendarId, name: g.name, color: groupColor(g), groupId: g.id, uid, mine, who: `${who}・${x.name}`, extra: true }));
+      (mc.extra || []).forEach((x) => {
+        // 我把自己的主要行事曆分享進群組：在我的畫面也算進這個群組
+        if (mine && x.calendarId === state.me.email) {
+          const p = list[0];
+          if (!p.sharedGroups) { p.sharedGroups = []; p.color = groupColor(g); }
+          p.sharedGroups.push(g.id);
+          return;
+        }
+        add({ id: x.calendarId, name: g.name, color: groupColor(g), groupId: g.id, uid, mine, who: `${who}・${x.name}`, extra: true });
+      });
     });
   });
   return list;
@@ -434,6 +443,7 @@ async function syncOnce(fromCache) {
   // 2b) 我分享進群組的其他行事曆：給成員「檢視」權限、移除不需要的
   const extraAcl = JSON.parse(JSON.stringify(state.extraAcl || {}));
   let aclChanged = false;
+  const granted = new Set(); // 這次有新開權限的群組 → 通知成員重新讀取
   for (const g of state.groups) {
     const mc = g.memberCals?.[me.uid];
     if (!mc) continue;
@@ -445,7 +455,14 @@ async function syncOnce(fromCache) {
       if (!rec) { rec = { calendarId, ours: [], pre: [] }; list.push(rec); aclChanged = true; }
       for (const em of others) {
         if (rec.ours.includes(em) || rec.pre.includes(em)) continue;
-        try { rec[await grantReaderIfNew(calendarId, em)].push(em); aclChanged = true; } catch (e) { console.warn('分享行事曆失敗', em, e); }
+        try {
+          rec[await grantReaderIfNew(calendarId, em)].push(em);
+          aclChanged = true;
+          granted.add(g.id);
+        } catch (e) {
+          console.warn('分享行事曆失敗', em, e);
+          toast(`分享行事曆給 ${em} 失敗：${e.message}`);
+        }
       }
       for (const em of [...rec.ours, ...rec.pre]) {
         if (others.includes(em)) continue;
@@ -484,6 +501,10 @@ async function syncOnce(fromCache) {
   if (aclChanged) {
     state.extraAcl = extraAcl;
     await saveMyUserDoc({ extraAcl });
+  }
+  // 權限開好後動一下群組資料，讓其他成員的網頁自動重新讀取行程
+  for (const gid of granted) {
+    try { await updateDoc(doc(db, 'groups', gid), { [`memberCals.${me.uid}.aclAt`]: Date.now() }); } catch (e) { console.warn(e); }
   }
 
   // 2.5) 群組待辦的可見名單跟上成員變動（例如有人用邀請連結加入）
@@ -586,6 +607,10 @@ function normEvent(ev, cal) {
 // ---------- 顯示切換 ----------
 const isHidden = (key) => state.hidden.has(key);
 function calVisible(cal) {
+  if (cal.sharedGroups?.length) {
+    // 已分享到群組的主要行事曆：「我的行事曆」或任何一個分享到的群組有顯示，就顯示
+    return !isHidden('me') || cal.sharedGroups.some((gid) => !isHidden(`g:${gid}`) && !isHidden(`m:${gid}:${state.me.uid}`));
+  }
   if (!cal.groupId) return !isHidden('me');
   return !isHidden(`g:${cal.groupId}`) && !isHidden(`m:${cal.groupId}:${cal.uid}`);
 }
@@ -817,7 +842,7 @@ function renderDay() {
     const time = ev.allDay ? '整天' : `${hm(ev.start)} – ${hm(ev.end)}${sameDay(ev.start, ev.end) ? '' : '（跨日）'}`;
     return `<div class="item clickable" data-ev="${esc(ev.calId)}|${esc(ev.id)}" style="border-left-color:${ev.cal.color}">
       <div class="body"><div class="t">${esc(ev.title)}</div>
-      <div class="sub">${time} · ${ev.cal.groupId ? '👥 ' : ''}${esc(ev.cal.name)}${ev.cal.groupId ? `（${esc(ev.cal.who)}）` : ''}${ev.location ? ' · 📍' + esc(ev.location) : ''}</div></div>
+      <div class="sub">${time} · ${ev.cal.sharedGroups ? `我的行事曆（已分享到 ${ev.cal.sharedGroups.map((gid) => `👥 ${esc(state.groups.find((g) => g.id === gid)?.name || '')}`).join('、')}）` : ''}${ev.cal.sharedGroups ? '' : (ev.cal.groupId ? '👥 ' : '') + esc(ev.cal.name)}${ev.cal.groupId ? `（${esc(ev.cal.who)}）` : ''}${ev.location ? ' · 📍' + esc(ev.location) : ''}</div></div>
       ${ev.canEdit ? '' : '<span class="sub" title="別人建立的，只能看">🔒</span>'}</div>`;
   }).join('');
   html += tds.map(todoItemHtml).join('');
