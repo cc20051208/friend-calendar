@@ -20,7 +20,7 @@ const CAL_SCOPE = 'https://www.googleapis.com/auth/calendar';
 const SCOPES = `openid email profile ${CAL_SCOPE}`;
 const CAL_API = 'https://www.googleapis.com/calendar/v3';
 const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Taipei';
-const COLORS = ['#2563eb', '#16a34a', '#ea580c', '#9333ea', '#db2777', '#0891b2', '#ca8a04', '#dc2626'];
+const COLORS = ['#2563eb', '#16a34a', '#ea580c', '#9333ea', '#db2777', '#0891b2', '#ca8a04', '#dc2626', '#4f46e5', '#0d9488', '#be185d', '#65a30d'];
 const BUSY_DAYS = 60; // 忙碌時段公開未來幾天
 const WEEK = ['日', '一', '二', '三', '四', '五', '六'];
 
@@ -296,6 +296,13 @@ function startListeners() {
 //  → 大家都看得到全部行程，但每個人只能改自己的（Google 本身就會擋，
 //    從 Google 日曆或 iPhone 也改不了別人的）。
 // =====================================================================
+// 每個人一個固定顏色：我永遠是第一個（藍色），其他人依照在群組裡出現的順序
+function personColor(email) {
+  const order = [state.me.email];
+  state.groups.forEach((g) => g.memberEmails.forEach((em) => { if (!order.includes(em)) order.push(em); }));
+  const i = order.indexOf(email);
+  return COLORS[(i < 0 ? order.length : i) % COLORS.length];
+}
 function groupColor(g) {
   const i = state.groups.findIndex((x) => x.id === g.id);
   return COLORS[(i + 1) % COLORS.length];
@@ -314,17 +321,17 @@ function calendars() {
       if (!mc?.calendarId || !g.memberEmails.includes(mc.email)) return;
       const mine = uid === state.me.uid;
       const who = mine ? '我' : (mc.name || mc.email);
-      add({ id: mc.calendarId, name: g.name, color: groupColor(g), groupId: g.id, uid, mine, who });
+      add({ id: mc.calendarId, name: g.name, color: personColor(mc.email), groupId: g.id, uid, mine, who });
       // 成員分享進群組的其他 Google 行事曆（整個行事曆，只能看）
       (mc.extra || []).forEach((x) => {
         // 我把自己的主要行事曆分享進群組：在我的畫面也算進這個群組
         if (mine && x.calendarId === state.me.email) {
           const p = list[0];
-          if (!p.sharedGroups) { p.sharedGroups = []; p.color = groupColor(g); }
+          if (!p.sharedGroups) p.sharedGroups = [];
           p.sharedGroups.push(g.id);
           return;
         }
-        add({ id: x.calendarId, name: g.name, color: groupColor(g), groupId: g.id, uid, mine, who: `${who}・${x.name}`, extra: true });
+        add({ id: x.calendarId, name: g.name, color: personColor(mc.email), groupId: g.id, uid, mine, who: `${who}・${x.name}`, extra: true });
       });
     });
   });
@@ -759,13 +766,25 @@ $('evDelete').onclick = () => run($('evDelete'), async () => {
 // =====================================================================
 //  畫面：行事曆
 // =====================================================================
+// 圖例用：大家的名字和顏色
+function people() {
+  const list = [{ email: state.me.email, name: '我', color: personColor(state.me.email) }];
+  state.groups.forEach((g) => Object.values(g.memberCals || {}).forEach((mc) => {
+    if (mc?.email && g.memberEmails.includes(mc.email) && !list.some((p) => p.email === mc.email)) {
+      list.push({ email: mc.email, name: mc.name || mc.email, color: personColor(mc.email) });
+    }
+  }));
+  return list.length > 1 ? list : [];
+}
+
 function renderLegend() {
   const chip = (key, dot, label) => `<button class="leg ${isHidden(key) ? 'off' : ''}" data-key="${esc(key)}" title="點一下切換顯示／隱藏">
     <i style="${dot}"></i>${esc(label)}</button>`;
   // 群組裡有成員被個別隱藏時，標示「部分」
   const partial = (g) => Object.keys(g.memberCals || {}).some((uid) => isHidden(`m:${g.id}:${uid}`));
   $('legend').innerHTML = chip('me', `background:${COLORS[0]}`, '我的行事曆')
-    + state.groups.map((g) => chip(`g:${g.id}`, `background:${groupColor(g)}`, `👥 ${g.name}${partial(g) && !isHidden(`g:${g.id}`) ? '（部分）' : ''}`)).join('')
+    + state.groups.map((g) => chip(`g:${g.id}`, 'display:none', `👥 ${g.name}${partial(g) && !isHidden(`g:${g.id}`) ? '（部分）' : ''}`)).join('')
+    + people().map((p) => `<span class="person"><i style="background:${p.color}"></i>${esc(p.name)}</span>`).join('')
     + chip('todo', 'border:1.5px solid var(--muted)', '待辦期限')
     + (state.groups.length ? '<button class="leg more" data-act="vis">⚙ 詳細</button>' : '');
 }
@@ -786,13 +805,13 @@ function openVisibility() {
   html += row('me', '<b>我的行事曆</b>', '你的 Google 主要行事曆', false);
   html += row('todo', '<b>待辦期限</b>', '有期限的待辦顯示在月曆上', false);
   state.groups.forEach((g) => {
-    html += row(`g:${g.id}`, `<b style="color:${groupColor(g)}">👥 ${esc(g.name)}</b>`, '整個群組', false);
+    html += row(`g:${g.id}`, `<b>👥 ${esc(g.name)}</b>`, '整個群組', false);
     Object.entries(g.memberCals || {}).forEach(([uid, mc]) => {
       if (!g.memberEmails.includes(mc.email)) return;
       const mine = uid === state.me.uid;
       const extras = (mc.extra || []).map((x) => esc(x.name));
       const sub = `群組行程${extras.length ? `＋分享的：${extras.join('、')}` : ''}`;
-      html += row(`m:${g.id}:${uid}`, `${mine ? '我' : esc(mc.name || mc.email)}`, sub, true);
+      html += row(`m:${g.id}:${uid}`, `<i class="dot" style="background:${personColor(mc.email)}"></i>${mine ? '我' : esc(mc.name || mc.email)}`, sub, true);
     });
   });
   html += '</div>';
@@ -1011,7 +1030,7 @@ function renderGroups() {
     const owner = g.ownerUid === state.me.uid;
     const chips = g.memberEmails.map((em) => {
       const ready = !!memberUidByEmail(g, em);
-      return `<span class="chip" style="border-color:${groupColor(g)}">${esc(em)}${em === g.ownerEmail ? ' 👑' : ''}${ready ? '' : '<small>（還沒開過網頁）</small>'}${
+      return `<span class="chip"><i class="dot" style="background:${personColor(em)}"></i>${esc(em)}${em === g.ownerEmail ? ' 👑' : ''}${ready ? '' : '<small>（還沒開過網頁）</small>'}${
         owner && em !== state.me.email ? `<button data-act="rm" data-email="${esc(em)}" title="移除">×</button>` : ''}</span>`;
     }).join('');
     return `<div class="card" data-group="${g.id}">
