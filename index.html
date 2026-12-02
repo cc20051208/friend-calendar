@@ -154,6 +154,19 @@
     </form>
   </div>
 
+  <!-- 選擇視窗（分享行事曆／複製行程） -->
+  <div id="pickSheet" class="overlay hidden">
+    <div class="sheet">
+      <h3 id="pickTitle"></h3>
+      <div id="pickBody"></div>
+      <div class="row">
+        <span class="grow"></span>
+        <button type="button" id="pickCancel" class="ghost">取消</button>
+        <button type="button" id="pickOk" class="primary">確定</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
 
   <script type="module" src="app.js"></script>

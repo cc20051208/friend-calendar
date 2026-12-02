@@ -69,6 +69,8 @@ const state = {
   unsub: [],
   myGroupCals: {}, // groupId -> 我在這個群組的行事曆 ID（存在 users 文件，跨裝置共用）
   subscribed: [], // 我已加進 Google 行事曆清單的「別人的」群組行事曆
+  hidden: new Set(), // 隱藏的行事曆：'me'、'todo'、'g:群組ID'、'm:群組ID:成員UID'
+  extraAcl: {}, // groupId -> [{ calendarId, ours: [email], pre: [email] }]：我分享進群組的行事曆，程式加過哪些權限
 
 };
 
@@ -219,6 +221,8 @@ onAuthStateChanged(auth, async (user) => {
     const mine = (await getDoc(doc(db, 'users', user.uid))).data() || {};
     state.myGroupCals = mine.groupCals || {};
     state.subscribed = mine.subscribed || [];
+    state.extraAcl = mine.extraAcl || {};
+    state.hidden = new Set(mine.hiddenCals || []);
   } catch (e) {
     if (e.code === 'permission-denied') {
       const email = state.me.email;
@@ -303,22 +307,57 @@ function myCalForGroup(g) {
 // 所有要顯示的行事曆：我的主要行事曆 + 每個群組裡每位成員的行事曆
 function calendars() {
   const list = [{ id: 'primary', name: '我的行事曆', color: COLORS[0], groupId: null, mine: true, who: '我' }];
+  const seen = new Set(['primary', state.me.email]);
+  const add = (c) => { if (!seen.has(c.id)) { seen.add(c.id); list.push(c); } };
   state.groups.forEach((g) => {
     Object.entries(g.memberCals || {}).forEach(([uid, mc]) => {
       if (!mc?.calendarId || !g.memberEmails.includes(mc.email)) return;
       const mine = uid === state.me.uid;
-      list.push({ id: mc.calendarId, name: g.name, color: groupColor(g), groupId: g.id, mine, who: mine ? '我' : (mc.name || mc.email) });
+      const who = mine ? '我' : (mc.name || mc.email);
+      add({ id: mc.calendarId, name: g.name, color: groupColor(g), groupId: g.id, uid, mine, who });
+      // 成員分享進群組的其他 Google 行事曆（整個行事曆，只能看）
+      (mc.extra || []).forEach((x) => add({ id: x.calendarId, name: g.name, color: groupColor(g), groupId: g.id, uid, mine, who: `${who}・${x.name}`, extra: true }));
     });
   });
   return list;
 }
-// 我可以新增行程的行事曆
+// 我可以新增行程的行事曆（我的主要行事曆 + 我在各群組的行事曆）
 function writableCals() {
-  return calendars().filter((c) => c.mine);
+  return calendars().filter((c) => c.mine && !c.extra);
+}
+// 屬於我自己的所有行事曆 ID（算忙碌時段用）
+function myOwnCalIds() {
+  const ids = new Set([state.me.email, ...Object.values(state.myGroupCals)]);
+  state.groups.forEach((g) => (g.memberCals?.[state.me.uid]?.extra || []).forEach((x) => ids.add(x.calendarId)));
+  return [...ids];
 }
 
 async function saveMyUserDoc(fields) {
-  await setDoc(doc(db, 'users', state.me.uid), fields, { merge: true });
+  // 用 updateDoc 整個取代欄位，刪掉的項目才會真的消失
+  await updateDoc(doc(db, 'users', state.me.uid), fields);
+}
+
+// 分享進群組的行事曆：這個人是否還需要這份權限（同一個行事曆可能分享到好幾個群組）
+function extraStillNeeded(calendarId, email, exceptGroupId) {
+  return state.groups.some((g) => g.id !== exceptGroupId
+    && g.memberEmails.includes(email)
+    && (g.memberCals?.[state.me.uid]?.extra || []).some((x) => x.calendarId === calendarId));
+}
+// 分享「檢視」權限；如果對方本來就有權限（你自己在 Google 日曆分享過），不去動它
+async function grantReaderIfNew(calendarId, email) {
+  try {
+    await gapi(`/calendars/${enc(calendarId)}/acl/${enc('user:' + email)}`);
+    return 'pre';
+  } catch (e) {
+    if (e.status !== 404) throw e;
+  }
+  await shareCalendar(calendarId, email, 'reader');
+  return 'ours';
+}
+async function revokeAcl(calendarId, email) {
+  try {
+    await gapi(`/calendars/${enc(calendarId)}/acl/${enc('user:' + email)}`, { method: 'DELETE' });
+  } catch (e) { if (e.status !== 404) throw e; }
 }
 
 let syncing = false;
@@ -390,6 +429,61 @@ async function syncOnce(fromCache) {
       await updateDoc(ref, { [`memberCals.${me.uid}.sharedWith`]: [...shared] });
       mc.sharedWith = [...shared];
     }
+  }
+
+  // 2b) 我分享進群組的其他行事曆：給成員「檢視」權限、移除不需要的
+  const extraAcl = JSON.parse(JSON.stringify(state.extraAcl || {}));
+  let aclChanged = false;
+  for (const g of state.groups) {
+    const mc = g.memberCals?.[me.uid];
+    if (!mc) continue;
+    const others = g.memberEmails.filter((em) => em !== me.email);
+    const want = (mc.extra || []).map((x) => x.calendarId);
+    const list = extraAcl[g.id] || [];
+    for (const calendarId of want) {
+      let rec = list.find((r) => r.calendarId === calendarId);
+      if (!rec) { rec = { calendarId, ours: [], pre: [] }; list.push(rec); aclChanged = true; }
+      for (const em of others) {
+        if (rec.ours.includes(em) || rec.pre.includes(em)) continue;
+        try { rec[await grantReaderIfNew(calendarId, em)].push(em); aclChanged = true; } catch (e) { console.warn('分享行事曆失敗', em, e); }
+      }
+      for (const em of [...rec.ours, ...rec.pre]) {
+        if (others.includes(em)) continue;
+        if (rec.ours.includes(em) && !extraStillNeeded(calendarId, em, g.id)) {
+          try { await revokeAcl(calendarId, em); } catch (e) { console.warn(e); continue; }
+        }
+        rec.ours = rec.ours.filter((x) => x !== em);
+        rec.pre = rec.pre.filter((x) => x !== em);
+        aclChanged = true;
+      }
+    }
+    // 取消分享的行事曆：收回程式加過的權限
+    for (const rec of [...list]) {
+      if (want.includes(rec.calendarId)) continue;
+      for (const em of rec.ours) {
+        if (!extraStillNeeded(rec.calendarId, em, g.id)) { try { await revokeAcl(rec.calendarId, em); } catch (e) { console.warn(e); } }
+      }
+      list.splice(list.indexOf(rec), 1);
+      aclChanged = true;
+    }
+    extraAcl[g.id] = list;
+  }
+  // 已經不在的群組：收回那個群組的分享權限
+  if (!fromCache) {
+    for (const gid of Object.keys(extraAcl)) {
+      if (state.groups.some((g) => g.id === gid)) continue;
+      for (const rec of extraAcl[gid]) {
+        for (const em of rec.ours) {
+          if (!extraStillNeeded(rec.calendarId, em, gid)) { try { await revokeAcl(rec.calendarId, em); } catch (e) { console.warn(e); } }
+        }
+      }
+      delete extraAcl[gid];
+      aclChanged = true;
+    }
+  }
+  if (aclChanged) {
+    state.extraAcl = extraAcl;
+    await saveMyUserDoc({ extraAcl });
   }
 
   // 2.5) 群組待辦的可見名單跟上成員變動（例如有人用邀請連結加入）
@@ -489,12 +583,30 @@ function normEvent(ev, cal) {
   };
 }
 
+// ---------- 顯示切換 ----------
+const isHidden = (key) => state.hidden.has(key);
+function calVisible(cal) {
+  if (!cal.groupId) return !isHidden('me');
+  return !isHidden(`g:${cal.groupId}`) && !isHidden(`m:${cal.groupId}:${cal.uid}`);
+}
+let hiddenTimer;
+function saveHidden() {
+  renderLegend(); renderMonth(); renderDay();
+  clearTimeout(hiddenTimer);
+  hiddenTimer = setTimeout(() => saveMyUserDoc({ hiddenCals: [...state.hidden] }).catch(console.warn), 800);
+}
+function toggleHidden(key) {
+  if (state.hidden.has(key)) state.hidden.delete(key); else state.hidden.add(key);
+  saveHidden();
+}
+
 function eventsOn(day) {
   const s = startOfDay(day);
   const e = addDays(s, 1);
-  return state.events.filter((ev) => ev.start < e && (ev.end > s || +ev.start === +s));
+  return state.events.filter((ev) => calVisible(ev.cal) && ev.start < e && (ev.end > s || +ev.start === +s));
 }
 function todosDue(day) {
+  if (isHidden('todo')) return [];
   const key = ymd(day);
   return state.todos.filter((t) => t.due === key);
 }
@@ -506,7 +618,7 @@ async function publishBusy() {
   if (!state.me) return;
   const from = startOfDay(new Date());
   const to = addDays(from, BUSY_DAYS);
-  const items = calendars().map((c) => ({ id: c.id === 'primary' ? state.me.email : c.id }));
+  const items = myOwnCalIds().map((id) => ({ id }));
   const r = await gapi('/freeBusy', { method: 'POST', body: { timeMin: from.toISOString(), timeMax: to.toISOString(), timeZone: TZ, items } });
   const all = [];
   Object.values(r.calendars || {}).forEach((c) => (c.busy || []).forEach((b) => all.push({ s: Date.parse(b.start), e: Date.parse(b.end) })));
@@ -623,9 +735,48 @@ $('evDelete').onclick = () => run($('evDelete'), async () => {
 //  畫面：行事曆
 // =====================================================================
 function renderLegend() {
-  $('legend').innerHTML = `<span><i style="background:${COLORS[0]}"></i>我的行事曆</span>`
-    + state.groups.map((g) => `<span><i style="background:${groupColor(g)}"></i>👥 ${esc(g.name)}</span>`).join('')
-    + '<span><i style="border:1.5px solid var(--muted)"></i>待辦期限</span>';
+  const chip = (key, dot, label) => `<button class="leg ${isHidden(key) ? 'off' : ''}" data-key="${esc(key)}" title="點一下切換顯示／隱藏">
+    <i style="${dot}"></i>${esc(label)}</button>`;
+  // 群組裡有成員被個別隱藏時，標示「部分」
+  const partial = (g) => Object.keys(g.memberCals || {}).some((uid) => isHidden(`m:${g.id}:${uid}`));
+  $('legend').innerHTML = chip('me', `background:${COLORS[0]}`, '我的行事曆')
+    + state.groups.map((g) => chip(`g:${g.id}`, `background:${groupColor(g)}`, `👥 ${g.name}${partial(g) && !isHidden(`g:${g.id}`) ? '（部分）' : ''}`)).join('')
+    + chip('todo', 'border:1.5px solid var(--muted)', '待辦期限')
+    + (state.groups.length ? '<button class="leg more" data-act="vis">⚙ 詳細</button>' : '');
+}
+
+$('legend').onclick = (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  if (b.dataset.act === 'vis') openVisibility();
+  else if (b.dataset.key) toggleHidden(b.dataset.key);
+};
+
+// 詳細設定：每個群組、每位成員分開勾選
+function openVisibility() {
+  const row = (key, label, sub, indent) => `<label style="${indent ? 'padding-left:22px' : ''}">
+    <input type="checkbox" data-key="${esc(key)}" ${isHidden(key) ? '' : 'checked'}>
+    <span>${label}${sub ? `<br><small>${sub}</small>` : ''}</span></label>`;
+  let html = '<p class="hint">勾選＝顯示。只影響你自己看到的畫面，不會影響別人。</p><div class="pick-list">';
+  html += row('me', '<b>我的行事曆</b>', '你的 Google 主要行事曆', false);
+  html += row('todo', '<b>待辦期限</b>', '有期限的待辦顯示在月曆上', false);
+  state.groups.forEach((g) => {
+    html += row(`g:${g.id}`, `<b style="color:${groupColor(g)}">👥 ${esc(g.name)}</b>`, '整個群組', false);
+    Object.entries(g.memberCals || {}).forEach(([uid, mc]) => {
+      if (!g.memberEmails.includes(mc.email)) return;
+      const mine = uid === state.me.uid;
+      const extras = (mc.extra || []).map((x) => esc(x.name));
+      const sub = `群組行程${extras.length ? `＋分享的：${extras.join('、')}` : ''}`;
+      html += row(`m:${g.id}:${uid}`, `${mine ? '我' : esc(mc.name || mc.email)}`, sub, true);
+    });
+  });
+  html += '</div>';
+  openPick('要顯示哪些行事曆', html, '套用', async () => {
+    $('pickBody').querySelectorAll('input[data-key]').forEach((i) => {
+      if (i.checked) state.hidden.delete(i.dataset.key); else state.hidden.add(i.dataset.key);
+    });
+    saveHidden();
+  });
 }
 
 function renderMonth() {
@@ -842,6 +993,14 @@ function renderGroups() {
       <h3>👥 ${esc(g.name)}${owner ? '<span class="badge">我建立的</span>' : ''}</h3>
       <div class="hint">每個成員都有自己的「👥 ${esc(g.name)}（名字）」行事曆。大家都看得到全部行程，但只能新增、修改、刪除自己建立的。</div>
       <div class="members">${chips}</div>
+      ${(() => {
+        const ex = g.memberCals?.[state.me.uid]?.extra || [];
+        return `<div class="hint">${ex.length ? `你分享給這個群組的行事曆：${ex.map((x) => esc(x.name)).join('、')}` : '你還沒有分享其他 Google 行事曆給這個群組。'}</div>`;
+      })()}
+      <div class="row wrap">
+        <button class="ghost small-btn" data-act="sharecal">🔗 分享我的 Google 行事曆</button>
+        <button class="ghost small-btn" data-act="copy">📥 挑行程複製進來</button>
+      </div>
       ${owner ? `<button class="primary" data-act="invite">📨 產生邀請連結（${INVITE_DAYS} 天內有效）</button>
         <div class="row"><button class="ghost small-btn" data-act="revoke">停用這個群組的所有邀請連結</button>
         <span class="grow"></span><button class="danger small-btn" data-act="delgroup">刪除群組</button></div>`
@@ -857,7 +1016,11 @@ $('groupList').onclick = (e) => {
   const g = state.groups.find((x) => x.id === card.dataset.group);
   if (!g) return;
   run(btn, async () => {
-    if (btn.dataset.act === 'invite') {
+    if (btn.dataset.act === 'sharecal') {
+      await openShareCalendars(g);
+    } else if (btn.dataset.act === 'copy') {
+      await openCopyEvents(g);
+    } else if (btn.dataset.act === 'invite') {
       const ref = await addDoc(collection(db, 'invites'), {
         groupId: g.id,
         groupName: g.name,
@@ -909,6 +1072,120 @@ $('groupList').onclick = (e) => {
     }
   });
 };
+
+// =====================================================================
+//  群組：分享整個行事曆 / 挑行程複製
+// =====================================================================
+let pickHandler = null;
+function openPick(title, html, okText, onOk) {
+  $('pickTitle').textContent = title;
+  $('pickBody').innerHTML = html;
+  $('pickOk').textContent = okText;
+  pickHandler = onOk;
+  $('pickSheet').classList.remove('hidden');
+}
+function closePick() { $('pickSheet').classList.add('hidden'); pickHandler = null; }
+$('pickCancel').onclick = closePick;
+$('pickSheet').onclick = (e) => { if (e.target === $('pickSheet')) closePick(); };
+$('pickOk').onclick = () => run($('pickOk'), async () => {
+  if (!pickHandler) return;
+  const done = await pickHandler();
+  if (done !== false) closePick();
+});
+
+// 我擁有的 Google 行事曆（不含程式建立的群組行事曆）
+async function myOwnedCalendars() {
+  const r = await gapi('/users/me/calendarList', { query: { minAccessRole: 'owner', maxResults: '250' } });
+  const groupCalIds = new Set(Object.values(state.myGroupCals));
+  return (r.items || [])
+    .filter((c) => !groupCalIds.has(c.id) && !c.deleted)
+    .map((c) => ({ id: c.primary ? state.me.email : c.id, name: c.primary ? '我的行事曆（主要）' : (c.summaryOverride || c.summary || c.id), primary: !!c.primary }))
+    .sort((a, b) => Number(b.primary) - Number(a.primary));
+}
+
+async function openShareCalendars(g) {
+  const mc = g.memberCals?.[state.me.uid];
+  if (!mc) throw new Error('你在這個群組的行事曆還在建立中，請幾秒後再試');
+  const cals = await myOwnedCalendars();
+  const current = new Set((mc.extra || []).map((x) => x.calendarId));
+  const html = `<p class="hint">勾選的行事曆，群組成員都能看到裡面<b>全部</b>的行程（只能看、不能改）。
+    之後你在 Google 日曆新增或修改行程，也會自動同步。取消勾選就會停止分享。</p>
+    <div class="pick-list">${cals.map((c) => `<label><input type="checkbox" value="${esc(c.id)}" data-name="${esc(c.name)}" ${current.has(c.id) ? 'checked' : ''}> ${esc(c.name)}</label>`).join('')
+    || '<div class="empty">找不到可以分享的行事曆</div>'}</div>`;
+  openPick(`分享到「👥 ${g.name}」`, html, '儲存', async () => {
+    const picked = [...$('pickBody').querySelectorAll('.pick-list input:checked')]
+      .map((i) => ({ calendarId: i.value, name: i.dataset.name.replace('（主要）', '') }));
+    await updateDoc(doc(db, 'groups', g.id), { [`memberCals.${state.me.uid}.extra`]: picked });
+    toast(picked.length ? '已更新，正在分享給群組成員…' : '已停止分享');
+  });
+}
+
+let copyCandidates = [];
+async function openCopyEvents(g) {
+  const target = myCalForGroup(g);
+  if (!target) throw new Error('你在這個群組的行事曆還在建立中，請幾秒後再試');
+  const cals = await myOwnedCalendars();
+  const today = startOfDay(new Date());
+  const html = `<label>從哪個行事曆 <select id="copySrc">${cals.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('')}</select></label>
+    <div class="row">
+      <label class="grow">從 <input type="date" id="copyFrom" value="${ymd(today)}"></label>
+      <label class="grow">到 <input type="date" id="copyTo" value="${ymd(addDays(today, 30))}"></label>
+    </div>
+    <button type="button" class="ghost" id="copyLoad">列出行程</button>
+    <div class="row"><label class="check"><input type="checkbox" id="copyAll"> 全選</label></div>
+    <div class="pick-list" id="copyList"><div class="empty">選好範圍後按「列出行程」</div></div>
+    <p class="hint">複製的是一份「副本」：之後改原本的行程，群組裡這份不會跟著變。想要自動同步，請用「🔗 分享我的 Google 行事曆」。</p>`;
+  openPick(`複製行程到「👥 ${g.name}」`, html, '複製勾選的行程', async () => {
+    const picked = [...$('copyList').querySelectorAll('input[data-i]:checked')].map((i) => copyCandidates[Number(i.dataset.i)]);
+    if (!picked.length) throw new Error('請先勾選要複製的行程');
+    let n = 0;
+    for (const ev of picked) {
+      const pick = (t) => (t.date ? { date: t.date } : { dateTime: t.dateTime, timeZone: t.timeZone || TZ });
+      await gapi(`/calendars/${enc(target)}/events`, {
+        method: 'POST',
+        body: {
+          summary: ev.summary || '（無標題）',
+          location: ev.location || '',
+          description: ev.description || '',
+          start: pick(ev.start),
+          end: pick(ev.end),
+          extendedProperties: { private: { copiedFrom: ev.id } },
+        },
+      });
+      n++;
+    }
+    toast(`已複製 ${n} 個行程到「${g.name}」`);
+    await loadEvents();
+    publishBusySoon();
+  });
+  $('copyAll').onchange = () => $('copyList').querySelectorAll('input[data-i]:not(:disabled)').forEach((i) => { i.checked = $('copyAll').checked; });
+  $('copyLoad').onclick = () => run($('copyLoad'), async () => {
+    const from = parseDate($('copyFrom').value);
+    const to = addDays(parseDate($('copyTo').value), 1);
+    if (to <= from) throw new Error('結束日期不能早於開始日期');
+    const list = async (calId) => {
+      const items = [];
+      let pageToken;
+      do {
+        const r = await gapi(`/calendars/${enc(calId)}/events`, { query: { timeMin: from.toISOString(), timeMax: to.toISOString(), singleEvents: 'true', orderBy: 'startTime', maxResults: '250', pageToken } });
+        items.push(...(r.items || []));
+        pageToken = r.nextPageToken;
+      } while (pageToken);
+      return items.filter((e) => e.status !== 'cancelled' && e.start);
+    };
+    const [src, existing] = await Promise.all([list($('copySrc').value), list(target)]);
+    const copied = new Set(existing.map((e) => e.extendedProperties?.private?.copiedFrom).filter(Boolean));
+    copyCandidates = src;
+    $('copyAll').checked = false;
+    $('copyList').innerHTML = src.map((e, i) => {
+      const st = e.start.date ? parseDate(e.start.date) : new Date(e.start.dateTime);
+      const when = e.start.date ? `${dayLabel(st)} 整天` : `${dayLabel(st)} ${hm(st)}`;
+      const done = copied.has(e.id);
+      return `<label><input type="checkbox" data-i="${i}" ${done ? 'disabled' : ''}>
+        <span><b>${esc(e.summary || '（無標題）')}</b><br><small>${when}${done ? ' · 已複製過' : ''}</small></span></label>`;
+    }).join('') || '<div class="empty">這段期間沒有行程</div>';
+  });
+}
 
 // =====================================================================
 //  畫面：約時間（找共同空檔）
